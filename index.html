@@ -16,7 +16,7 @@ button,input{font:inherit;border-radius:8px;padding:12px;border:1px solid var(--
 button.fort{background:var(--encre);color:var(--fond);border-color:var(--encre);font-weight:600}
 .rang{display:flex;gap:8px;margin:8px 0;flex-wrap:wrap}
 .rang>*{flex:1;min-width:0}
-#lecteur{border-radius:8px;overflow:hidden}
+#lecteur{width:100%;border-radius:8px}#lecteur[hidden]{display:none}
 label{color:var(--doux);font-size:14px;display:block}
 li{background:var(--fiche);border-bottom:1px solid var(--trait);padding:10px 12px;display:flex;gap:8px;align-items:center}
 ul{list-style:none;padding:0}
@@ -31,7 +31,7 @@ li button{padding:6px 10px}
 <body>
 <main>
 <h1>Scan ISBN</h1>
-<div id="lecteur"></div>
+<video id="lecteur" playsinline muted hidden></video>
 <div class="rang"><button id="camera" class="fort">Démarrer la caméra</button></div>
 <form id="saisie" class="rang">
   <input id="manuel" inputmode="text" autocomplete="off" placeholder="Saisir un ISBN" aria-label="ISBN">
@@ -46,12 +46,13 @@ li button{padding:6px 10px}
   <button id="relancer">Relancer les N/A</button>
   <button id="vider">Vider la liste</button>
 </div>
+<details><summary>Clé Google Books (facultatif)</summary><div class="rang"><input id="cle" autocomplete="off" placeholder="Coller la clé" aria-label="Clé Google Books"></div></details>
 <p id="compte" aria-live="polite"></p>
 <ul id="liste"></ul>
 </main>
 <div id="bandeau" role="status"></div>
 
-<script src="https://cdnjs.cloudflare.com/ajax/libs/html5-qrcode/2.3.8/html5-qrcode.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/barcode-detector@3.0.1/dist/iife/ponyfill.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 <script>
 const CLE='scanIsbn.v1', NA='N/A';
@@ -78,7 +79,7 @@ function afficher(){
     const titre=document.createElement('strong'),info=document.createElement('small'),x=document.createElement('button');
     if(l.titre===NA)li.className='na';
     titre.textContent=l.attente?'Recherche…':l.titre;
-    info.textContent=l.auteur+', ISBN '+l.isbn;
+    info.textContent=l.auteur+', ISBN '+l.isbn+(l.diag&&!l.attente?'. '+l.diag:'');
     x.textContent='✕';x.setAttribute('aria-label','Supprimer '+l.isbn);
     x.onclick=()=>{livres=livres.filter(a=>a!==l);sauver();afficher()};
     div.append(titre,info);li.append(div,x);return li;
@@ -93,21 +94,43 @@ function cleValide(i){
   return false;
 }
 
-async function lireJson(url){
-  const c=new AbortController(),t=setTimeout(()=>c.abort(),6000);
-  try{const r=await fetch(url,{signal:c.signal});return r.ok?await r.json():null}
-  catch(e){return null}
+// Lit une source et note la raison d'un échec
+async function lire(url,nom,diag,texte){
+  const c=new AbortController(),t=setTimeout(()=>c.abort(),8000);
+  try{
+    const r=await fetch(url,{signal:c.signal});
+    if(!r.ok){diag.push(nom+' : erreur '+r.status);return null}
+    return await (texte?r.text():r.json());
+  }catch(e){diag.push(nom+' : pas de réponse');return null}
   finally{clearTimeout(t)}
 }
+async function google(isbn,diag){
+  const cle=$('cle').value.trim();
+  const d=await lire('https://www.googleapis.com/books/v1/volumes?q=isbn:'+isbn+(cle?'&key='+encodeURIComponent(cle):''),'Google',diag);
+  const v=d?.items?.[0]?.volumeInfo;
+  if(d&&!v)diag.push('Google : inconnu');
+  return v&&{titre:v.title,auteurs:v.authors};
+}
+async function openLibrary(isbn,diag){
+  const d=await lire('https://openlibrary.org/api/books?bibkeys=ISBN:'+isbn+'&format=json&jscmd=data','Open Library',diag);
+  const v=d?.['ISBN:'+isbn];
+  if(d&&!v)diag.push('Open Library : inconnu');
+  return v&&{titre:v.title,auteurs:v.authors?.map(a=>a.name)};
+}
+async function bnf(isbn,diag){
+  const q=encodeURIComponent('bib.isbn adj "'+isbn+'"');
+  const x=await lire('https://catalogue.bnf.fr/api/SRU?version=1.2&operation=searchRetrieve&recordSchema=dublincore&maximumRecords=1&query='+q,'BnF',diag,true);
+  if(!x)return null;
+  const doc=new DOMParser().parseFromString(x,'text/xml');
+  const dc=n=>[...doc.getElementsByTagNameNS('http://purl.org/dc/elements/1.1/',n)].map(e=>e.textContent);
+  const titre=dc('title')[0]?.split(' / ')[0];
+  if(!titre){diag.push('BnF : inconnu');return null}
+  return {titre,auteurs:dc('creator').map(a=>a.replace(/\s*\([^)]*\)/g,'').split('. Auteur')[0])};
+}
 async function chercher(isbn){
-  const g=await lireJson('https://www.googleapis.com/books/v1/volumes?q=isbn:'+isbn);
-  let v=g?.items?.[0]?.volumeInfo;
-  if(!v){
-    const o=await lireJson('https://openlibrary.org/api/books?bibkeys=ISBN:'+isbn+'&format=json&jscmd=data');
-    v=o?.['ISBN:'+isbn];
-  }
-  const auteurs=(v?.authors||[]).map(a=>typeof a==='string'?a:a.name).filter(Boolean);
-  return {titre:v?.title||NA,auteur:auteurs.join(', ')||NA};
+  const diag=[];
+  const v=await google(isbn,diag)||await openLibrary(isbn,diag)||await bnf(isbn,diag);
+  return {titre:v?.titre||NA,auteur:v?.auteurs?.join(' ; ')||NA,diag:v?'':diag.join(', ')};
 }
 async function completer(livre){
   livre.attente=true;afficher();
@@ -115,7 +138,7 @@ async function completer(livre){
   // Une relance qui échoue ne remplace pas une valeur déjà trouvée
   if(r.titre!==NA)livre.titre=r.titre;
   if(r.auteur!==NA)livre.auteur=r.auteur;
-  livre.attente=false;sauver();afficher();
+  livre.diag=r.diag;livre.attente=false;sauver();afficher();
   if(livres.includes(livre))annoncer(livre.titre===NA?'Introuvable, enregistré en N/A : '+livre.isbn:'Ajouté : '+livre.titre);
 }
 function ajouter(brut){
@@ -130,7 +153,7 @@ function ajouter(brut){
   livres.push(livre);sauver();completer(livre);
 }
 
-let lecteur,actif=false,dernier='',vu=0,audio;
+let flux=null,dernier='',vu=0,audio;
 function lu(code){
   const maintenant=Date.now();
   // Un livre resté devant l'objectif n'est compté qu'une fois
@@ -141,18 +164,34 @@ function lu(code){
   if(audio){const o=audio.createOscillator();o.connect(audio.destination);o.start();o.stop(audio.currentTime+.08)}
   ajouter(code);
 }
+async function analyser(detecteur,video){
+  while(flux){
+    try{
+      if(video.readyState>=2){
+        const codes=await detecteur.detect(video);
+        if(flux&&codes.length)lu(codes[0].rawValue);
+      }
+    }catch(e){annoncer('Lecteur de codes non chargé : vérifiez la connexion.')}
+    await new Promise(r=>setTimeout(r,200));
+  }
+}
+function arreter(){
+  flux?.getTracks().forEach(p=>p.stop());
+  flux=null;$('lecteur').hidden=true;
+}
 $('camera').onclick=async()=>{
-  const bouton=$('camera');bouton.disabled=true;
-  try{
-    if(actif){await lecteur.stop();actif=false}
-    else{
-      try{audio=audio||new AudioContext()}catch(e){}
-      lecteur=lecteur||new Html5Qrcode('lecteur',{formatsToSupport:[Html5QrcodeSupportedFormats.EAN_13],verbose:false});
-      await lecteur.start({facingMode:'environment'},{fps:10,qrbox:(l,h)=>({width:Math.floor(l*.85),height:Math.floor(h*.45)})},lu,()=>{});
-      actif=true;
-    }
-  }catch(e){annoncer('Caméra indisponible : vérifiez l’autorisation et l’adresse en https.')}
-  bouton.textContent=actif?'Arrêter la caméra':'Démarrer la caméra';
+  const bouton=$('camera'),video=$('lecteur');
+  bouton.disabled=true;
+  if(flux)arreter();
+  else try{
+    try{audio=audio||new AudioContext();audio.resume()}catch(e){}
+    const detecteur=new BarcodeDetectionAPI.BarcodeDetector({formats:['ean_13']});
+    flux=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment',width:{ideal:1920},height:{ideal:1080}}});
+    video.srcObject=flux;video.hidden=false;
+    await video.play();
+    analyser(detecteur,video);
+  }catch(e){arreter();annoncer('Caméra indisponible : '+e.name)}
+  bouton.textContent=flux?'Arrêter la caméra':'Démarrer la caméra';
   bouton.disabled=false;
 };
 $('saisie').onsubmit=e=>{e.preventDefault();ajouter($('manuel').value);$('manuel').value=''};
@@ -198,6 +237,8 @@ $('vider').onclick=()=>{
   if(Date.now()-confirmation>3000){confirmation=Date.now();return annoncer('Touchez encore « Vider la liste » pour confirmer.')}
   livres=[];confirmation=0;sauver();afficher();
 };
+try{$('cle').value=localStorage.getItem('scanIsbn.cle')||''}catch(e){}
+$('cle').onchange=()=>{try{localStorage.setItem('scanIsbn.cle',$('cle').value.trim())}catch(e){}};
 afficher();
 </script>
 </body>
