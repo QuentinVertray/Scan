@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Scan ISBN</title>
+<style>
+:root{--fond:#eef2f0;--fiche:#fff;--encre:#17322c;--doux:#536b65;--trait:#c5d3ce;--tampon:#a8264a;color-scheme:light dark}
+@media(prefers-color-scheme:dark){:root{--fond:#101b18;--fiche:#192823;--encre:#e7f0ec;--doux:#9fb5ae;--trait:#33483f;--tampon:#ff8ca8}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--fond);color:var(--encre);font:16px/1.4 -apple-system,system-ui,sans-serif;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+main{max-width:640px;margin:auto;padding:16px}
+h1{font:700 30px Georgia,serif;margin:4px 0 14px}
+button,input{font:inherit;border-radius:8px;padding:12px;border:1px solid var(--trait);background:var(--fiche);color:var(--encre)}
+button.fort{background:var(--encre);color:var(--fond);border-color:var(--encre);font-weight:600}
+.rang{display:flex;gap:8px;margin:8px 0;flex-wrap:wrap}
+.rang>*{flex:1;min-width:0}
+#lecteur{border-radius:8px;overflow:hidden}
+label{color:var(--doux);font-size:14px;display:block}
+li{background:var(--fiche);border-bottom:1px solid var(--trait);padding:10px 12px;display:flex;gap:8px;align-items:center}
+ul{list-style:none;padding:0}
+li div{flex:1;min-width:0;overflow-wrap:anywhere}
+li small{display:block;color:var(--doux)}
+li button{padding:6px 10px}
+.na strong{color:var(--tampon)}
+#bandeau{position:fixed;left:16px;right:16px;bottom:calc(16px + env(safe-area-inset-bottom));background:var(--encre);color:var(--fond);padding:12px;border-radius:8px;text-align:center;pointer-events:none;opacity:0}
+#bandeau.visible{opacity:1}
+</style>
+</head>
+<body>
+<main>
+<h1>Scan ISBN</h1>
+<div id="lecteur"></div>
+<div class="rang"><button id="camera" class="fort">Démarrer la caméra</button></div>
+<form id="saisie" class="rang">
+  <input id="manuel" inputmode="text" autocomplete="off" placeholder="Saisir un ISBN" aria-label="ISBN">
+  <button style="flex:0 0 auto">Ajouter</button>
+</form>
+<label><input type="checkbox" id="doublons"> Ajouter aussi les doublons</label>
+<div class="rang">
+  <button id="xlsx" class="fort">Exporter en Excel</button>
+  <button id="csv">Exporter en CSV</button>
+</div>
+<div class="rang">
+  <button id="relancer">Relancer les N/A</button>
+  <button id="vider">Vider la liste</button>
+</div>
+<p id="compte" aria-live="polite"></p>
+<ul id="liste"></ul>
+</main>
+<div id="bandeau" role="status"></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/html5-qrcode/2.3.8/html5-qrcode.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<script>
+const CLE='scanIsbn.v1', NA='N/A';
+const $=id=>document.getElementById(id);
+let livres=[];
+try{livres=JSON.parse(localStorage.getItem(CLE))||[]}catch(e){}
+livres.forEach(l=>l.attente=false);
+
+function sauver(){
+  try{localStorage.setItem(CLE,JSON.stringify(livres))}
+  catch(e){annoncer('Sauvegarde impossible : exportez la liste maintenant.')}
+}
+let minuterie;
+function annoncer(texte){
+  $('bandeau').textContent=texte;
+  $('bandeau').classList.add('visible');
+  clearTimeout(minuterie);
+  minuterie=setTimeout(()=>$('bandeau').classList.remove('visible'),2500);
+}
+function afficher(){
+  $('compte').textContent=livres.length?livres.length+' livre(s) dans la liste':'Aucun livre. Scannez un code-barres pour commencer.';
+  $('liste').replaceChildren(...[...livres].reverse().map(l=>{
+    const li=document.createElement('li'),div=document.createElement('div');
+    const titre=document.createElement('strong'),info=document.createElement('small'),x=document.createElement('button');
+    if(l.titre===NA)li.className='na';
+    titre.textContent=l.attente?'Recherche…':l.titre;
+    info.textContent=l.auteur+', ISBN '+l.isbn;
+    x.textContent='✕';x.setAttribute('aria-label','Supprimer '+l.isbn);
+    x.onclick=()=>{livres=livres.filter(a=>a!==l);sauver();afficher()};
+    div.append(titre,info);li.append(div,x);return li;
+  }));
+}
+
+// Nettoyage : ne garde que les chiffres et le X final des ISBN-10
+const nettoyer=s=>s.toUpperCase().replace(/[^0-9X]/g,'');
+function cleValide(i){
+  if(/^\d{13}$/.test(i))return [...i].reduce((s,c,n)=>s+c*(n%2?3:1),0)%10===0;
+  if(/^\d{9}[\dX]$/.test(i))return [...i].reduce((s,c,n)=>s+(c==='X'?10:+c)*(10-n),0)%11===0;
+  return false;
+}
+
+async function lireJson(url){
+  const c=new AbortController(),t=setTimeout(()=>c.abort(),6000);
+  try{const r=await fetch(url,{signal:c.signal});return r.ok?await r.json():null}
+  catch(e){return null}
+  finally{clearTimeout(t)}
+}
+async function chercher(isbn){
+  const g=await lireJson('https://www.googleapis.com/books/v1/volumes?q=isbn:'+isbn);
+  let v=g?.items?.[0]?.volumeInfo;
+  if(!v){
+    const o=await lireJson('https://openlibrary.org/api/books?bibkeys=ISBN:'+isbn+'&format=json&jscmd=data');
+    v=o?.['ISBN:'+isbn];
+  }
+  const auteurs=(v?.authors||[]).map(a=>typeof a==='string'?a:a.name).filter(Boolean);
+  return {titre:v?.title||NA,auteur:auteurs.join(', ')||NA};
+}
+async function completer(livre){
+  livre.attente=true;afficher();
+  const r=await chercher(livre.isbn);
+  // Une relance qui échoue ne remplace pas une valeur déjà trouvée
+  if(r.titre!==NA)livre.titre=r.titre;
+  if(r.auteur!==NA)livre.auteur=r.auteur;
+  livre.attente=false;sauver();afficher();
+  if(livres.includes(livre))annoncer(livre.titre===NA?'Introuvable, enregistré en N/A : '+livre.isbn:'Ajouté : '+livre.titre);
+}
+function ajouter(brut){
+  const isbn=nettoyer(brut);
+  if(!isbn){annoncer('Saisissez des chiffres.');return}
+  if(livres.some(l=>l.isbn===isbn)){
+    if(!$('doublons').checked){annoncer('Déjà scanné : '+isbn);return}
+    annoncer('Doublon ajouté : '+isbn);
+  }else annoncer(cleValide(isbn)?'Code lu : '+isbn:'ISBN à vérifier, enregistré : '+isbn);
+  // La ligne est sauvegardée en N/A avant la recherche : rien ne se perd
+  const livre={isbn,titre:NA,auteur:NA,date:new Date().toLocaleDateString('fr-FR')};
+  livres.push(livre);sauver();completer(livre);
+}
+
+let lecteur,actif=false,dernier='',vu=0,audio;
+function lu(code){
+  const maintenant=Date.now();
+  // Un livre resté devant l'objectif n'est compté qu'une fois
+  const encore=code===dernier&&maintenant-vu<2500;
+  dernier=code;vu=maintenant;
+  if(encore)return;
+  if(!/^97[89]\d{10}$/.test(code)){annoncer('Ce code n’est pas un ISBN : visez celui en 978 ou 979.');return}
+  if(audio){const o=audio.createOscillator();o.connect(audio.destination);o.start();o.stop(audio.currentTime+.08)}
+  ajouter(code);
+}
+$('camera').onclick=async()=>{
+  const bouton=$('camera');bouton.disabled=true;
+  try{
+    if(actif){await lecteur.stop();actif=false}
+    else{
+      try{audio=audio||new AudioContext()}catch(e){}
+      lecteur=lecteur||new Html5Qrcode('lecteur',{formatsToSupport:[Html5QrcodeSupportedFormats.EAN_13],verbose:false});
+      await lecteur.start({facingMode:'environment'},{fps:10,qrbox:(l,h)=>({width:Math.floor(l*.85),height:Math.floor(h*.45)})},lu,()=>{});
+      actif=true;
+    }
+  }catch(e){annoncer('Caméra indisponible : vérifiez l’autorisation et l’adresse en https.')}
+  bouton.textContent=actif?'Arrêter la caméra':'Démarrer la caméra';
+  bouton.disabled=false;
+};
+$('saisie').onsubmit=e=>{e.preventDefault();ajouter($('manuel').value);$('manuel').value=''};
+
+const tableau=()=>[['ISBN','Titre','Auteur','Date d’ajout'],...livres.map(l=>[l.isbn,l.titre,l.auteur,l.date])];
+async function livrer(contenu,nom,type){
+  const fichier=new File([contenu],nom,{type});
+  if(navigator.canShare?.({files:[fichier]})){
+    try{await navigator.share({files:[fichier]});return}
+    catch(e){if(e.name==='AbortError')return}
+  }
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(fichier);a.download=nom;a.click();
+  setTimeout(()=>URL.revokeObjectURL(a.href),10000);
+}
+const jour=()=>new Date().toISOString().slice(0,10);
+$('xlsx').onclick=()=>{
+  if(!livres.length)return annoncer('La liste est vide.');
+  // Les chaînes restent du texte : pas de notation scientifique pour l'ISBN
+  const feuille=XLSX.utils.aoa_to_sheet(tableau());
+  feuille['!cols']=[{wch:16},{wch:50},{wch:30},{wch:14}];
+  const classeur=XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(classeur,feuille,'Livres');
+  livrer(XLSX.write(classeur,{bookType:'xlsx',type:'array'}),'livres-'+jour()+'.xlsx','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+};
+$('csv').onclick=()=>{
+  if(!livres.length)return annoncer('La liste est vide.');
+  const lignes=tableau().map((ligne,n)=>ligne.map((v,c)=>{
+    let t=String(v).replace(/"/g,'""');
+    if(n&&c===0)return '="'+t+'"';
+    if(/^[=+\-@]/.test(t))t="'"+t;
+    return '"'+t+'"';
+  }).join(';'));
+  livrer('\ufeff'+lignes.join('\r\n'),'livres-'+jour()+'.csv','text/csv');
+};
+$('relancer').onclick=async()=>{
+  const manquants=livres.filter(l=>l.titre===NA||l.auteur===NA);
+  if(!manquants.length)return annoncer('Aucun N/A à relancer.');
+  for(const l of manquants)await completer(l);
+};
+let confirmation=0;
+$('vider').onclick=()=>{
+  if(Date.now()-confirmation>3000){confirmation=Date.now();return annoncer('Touchez encore « Vider la liste » pour confirmer.')}
+  livres=[];confirmation=0;sauver();afficher();
+};
+afficher();
+</script>
+</body>
+</html>
